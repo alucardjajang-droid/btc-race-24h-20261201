@@ -6,13 +6,7 @@
 //   15-bar log return >= +25 bps AND 30-bar log return >= +10 bps.
 //   The 30-bar lookback means the bot can trade from bar 30, not after a
 //   60-bar warm-up that throws the first hour away.
-// - At most TWO entries per window: one ride, then (only on a fresh, strong
-//   trend after a cooldown) at most one more. After that, sit in cash
-//   (wind-down). The second leg must earn its place: same strict gate plus
-//   a 30-bar cooldown after the previous exit, so the bot never chases the
-//   same move's noise. Dev analysis: the window has a genuine second leg
-//   (bar ~292, +66 bps gross) after the first (+138 bps); a third leg
-//   (bar ~394) is a loser (-33 bps), so the cap stays at two entries.
+// - At most ONE entry per window. After the leg ends, sit in cash (wind-down).
 // - No dip-buying, no averaging down, no scale-in.
 // - Profit lock: trailing stop 60 bps, tightening to 30 bps once the position
 //   is +100 bps in profit.
@@ -30,8 +24,7 @@ const LOOK_SHORT = 15; // bars for the short trend
 const LOOK_LONG = 30; // bars for the confirming trend
 const ENTER_SHORT_BPS = 25; // 15-bar log return must be >= +25 bps
 const ENTER_LONG_BPS = 10; // 30-bar log return must be >= +10 bps
-const MAX_ENTRIES = 2; // at most two rides per window (see header)
-const COOLDOWN_BARS = 30; // bars to wait after an exit before a fresh entry
+const MAX_ENTRIES = 1; // one ride per window
 const TRAIL_LOOSE_BPS = 60; // trailing stop before the position is +100 bps in profit
 const TRAIL_TIGHT_BPS = 30; // trailing stop once the position is +100 bps in profit
 const PROFIT_LOCK_BPS = 100; // gain at which the trailing stop tightens
@@ -42,7 +35,6 @@ let symbol = '';
 // Close history by batch seq (BigInt, price-scale units; null before the first bar).
 const closes: (bigint | null)[] = [];
 let entriesUsed = 0;
-let lastExitSeq = -1e9; // seq of the last exit sell order
 let entryPx: bigint | null = null; // fill price of the entry buy
 let peak: bigint | null = null; // highest close since entry
 let buyAttempts = 0;
@@ -67,8 +59,8 @@ await runBars({
           entryPx = BigInt(f.price);
           peak = entryPx;
         } else {
-          // Entry was refused; undo this entry's count so it can retry.
-          entriesUsed = Math.max(0, entriesUsed - 1);
+          // Entry was refused; allow one retry with a fresh client id.
+          entriesUsed = 0;
         }
         pendingBuyId = null;
       }
@@ -98,15 +90,13 @@ await runBars({
         };
         entryPx = null;
         peak = null;
-        lastExitSeq = seq;
         return [sell];
       }
       return [];
     }
 
-    // --- flat: look for an entry ---
+    // --- flat: look for the one entry ---
     if (entriesUsed >= MAX_ENTRIES) return [];
-    if (entriesUsed > 0 && seq - lastExitSeq < COOLDOWN_BARS) return []; // cooldown after an exit
     if (seq < LOOK_LONG) return [];
     const thenS = closes[seq - LOOK_SHORT];
     const thenL = closes[seq - LOOK_LONG];
@@ -118,7 +108,7 @@ await runBars({
       const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
       const slice = state.cash < byWeight ? state.cash : byWeight;
       if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
-      entriesUsed += 1; // count entries (NOT `= 1`: that caps at one forever)
+      entriesUsed = 1;
       pendingBuyId = `buy${++buyAttempts}`;
       const buy: BuyInput = {
         side: 'buy',
